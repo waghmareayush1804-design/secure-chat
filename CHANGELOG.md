@@ -5,6 +5,15 @@ All notable changes to **Project Armadillo** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Stdlib-Only Go Blind TCP Relay (`relay-go/`):** Implemented drop-in length-prefixed blind relay (`main.go`, `relay.go`, `go.mod`, `relay_test.go`) with concurrent goroutine-per-connection handling, per-peer write serialization, `--host`/`--port`/`--max-clients`/`--max-frame-bytes` CLI flags, pre-arrival buffering, and graceful `SIGINT`/`SIGTERM` shutdown.
+- **Python ↔ Go v2 Interop Test (`tests/test_go_relay_interop.py`):** Verified end-to-end X25519 + ML-KEM-768 + ML-DSA-65 handshake, matching 60-digit safety numbers, fixed-bucket padding, and periodic ML-KEM-768 rekeying across the compiled Go relay binary.
+- **Head-to-Head Relay Benchmark (`scripts/bench_relay.py`):** Added Python `server.py` vs. Go `armadillo-relay` loopback throughput (2-peer and 10-peer concurrent), one-way latency (mean/P50/P95), and RSS memory benchmark with Markdown output.
+- **Cross-Platform Release Build (`relay-go/build.sh`, `Makefile`):** Added `make build-relay-release` producing stripped static binaries (`linux/amd64`, `linux/arm64`, `windows/amd64`, `darwin/amd64`, `darwin/arm64`) and `relay-go/dist/SHA256SUMS.txt`.
+- **CI Go & Interop Verification (`.github/workflows/ci.yml`):** Added `go-relay` CI job (`go vet`, `go test -race`, release build) and provisioned Go in the Python matrix job so interop tests execute in CI.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

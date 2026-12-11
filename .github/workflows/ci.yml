@@ -10,8 +10,34 @@ permissions:
   contents: read
 
 jobs:
+  go-relay:
+    name: Go Relay Vet, Race Tests & Release Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache-dependency-path: relay-go/go.mod
+
+      - name: Go Vet & Race Tests
+        working-directory: relay-go
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Verify Cross-Platform Release Build
+        run: |
+          chmod +x relay-go/build.sh
+          ./relay-go/build.sh
+          (cd relay-go/dist && sha256sum -c SHA256SUMS.txt)
+
   test:
-    name: Test & Lint (Python ${{ matrix.python-version }})
+    name: Test, Lint & Interop (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -28,6 +54,12 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
 
+      - name: Set up Go (for Python-Go Interop Tests)
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache-dependency-path: relay-go/go.mod
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -36,9 +68,9 @@ jobs:
 
       - name: Lint and Static Analysis
         run: |
-          python -m py_compile Home.py pages/1_Chat_Terminal.py crypto_client.py server.py bob_agent.py bob_ai.py "stegno code.py" scripts/bench_handshake.py
+          python -m py_compile Home.py pages/1_Chat_Terminal.py crypto_client.py server.py bob_agent.py bob_ai.py "stegno code.py" scripts/bench_handshake.py scripts/bench_relay.py
           ruff check .
 
-      - name: Run Automated Test Suite (Unit + Attack Simulations)
+      - name: Run Automated Test Suite (Unit, Attack Sim & Go Interop)
         run: |
           pytest -v tests/

@@ -52,3 +52,8 @@ Thumbs.db
 *.log
 scratch/
 tmp/
+
+# Compiled Go relay binaries and distribution artifacts
+relay-go/armadillo-relay
+relay-go/armadillo-relay.exe
+relay-go/dist/
