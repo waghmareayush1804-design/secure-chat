@@ -36,9 +36,9 @@ jobs:
 
       - name: Lint and Static Analysis
         run: |
-          python -m py_compile Home.py pages/1_Chat_Terminal.py crypto_client.py server.py bob_agent.py bob_ai.py "stegno code.py"
+          python -m py_compile Home.py pages/1_Chat_Terminal.py crypto_client.py server.py bob_agent.py bob_ai.py "stegno code.py" scripts/bench_handshake.py
           ruff check .
 
-      - name: Run Automated Test Suite
+      - name: Run Automated Test Suite (Unit + Attack Simulations)
         run: |
-          python -m unittest discover -s tests -p "test_*.py" -v
+          pytest -v tests/

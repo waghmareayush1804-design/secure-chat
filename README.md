@@ -1,259 +1,170 @@
-# 🛡️ Project Armadillo: Post-Quantum Zero-Knowledge Communications
+# 🛡️ Project Armadillo (v2): Post-Quantum Zero-Knowledge Communications
 
 [![CI](https://github.com/waghmareayush1804-design/secure-chat/actions/workflows/ci.yml/badge.svg)](https://github.com/waghmareayush1804-design/secure-chat/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
-[![Cryptography FIPS 203](https://img.shields.io/badge/ML--KEM--768-NIST%20FIPS%20203-emerald.svg)](https://csrc.nist.gov/pubs/fips/203/final)
+[![Cryptography FIPS 203/204](https://img.shields.io/badge/ML--KEM--768%20%2B%20ML--DSA--65-NIST%20FIPS%20203%2F204-emerald.svg)](https://csrc.nist.gov/pubs/fips/203/final)
 [![License: Proprietary](https://img.shields.io/badge/license-All%20Rights%20Reserved-lightgrey.svg)](LICENSE)
 
-An end-to-end encrypted, zero-knowledge communication system designed to neutralize **Harvest Now, Decrypt Later (HNDL)** attacks through a hybrid cryptographic exchange combining **NIST FIPS 203 (ML-KEM-768)** and classical **X25519 (ECDH)**, sealed with **AES-256-GCM**, routed through a blind TCP relay, and integrated with sovereign local AI inference.
+> **⚠️ Experimental Research Prototype:** Project Armadillo is an experimental research prototype and has not undergone an independent cryptographic audit. Do not rely on it for life-safety or production high-assurance communications.
+
+An end-to-end encrypted, zero-knowledge communication system designed to neutralize **Harvest Now, Decrypt Later (HNDL)** attacks through the **Armadillo v2 protocol**: a mutually authenticated post-quantum hybrid exchange (**X25519 + ML-KEM-768** authenticated with **ML-DSA-65**), per-message symmetric ratcheting with periodic **ML-KEM-768** rekeying, metadata-resistant bucket padding and optional FIFO send jitter, a blind TCP relay, and prompt-injection-sandboxed local AI inference.
 
 ---
 
 ## 1. Problem Statement
 
-Adversaries, hostile states, and corporate espionage operations routinely intercept, record, and archive vast volumes of encrypted public and private network communications. Although this data is protected by classical cryptography (RSA, ECDH, Diffie-Hellman) today, the emergence of **Cryptographically Relevant Quantum Computers (CRQCs)** running **Shor's Algorithm** will render discrete logarithms and prime factorization solvable in polynomial time $\mathcal{O}((\log N)^3)$. 
+Adversaries, hostile states, and corporate espionage operations routinely intercept, record, and archive vast volumes of encrypted public and private network communications. Although classical cryptography (RSA, ECDH, Diffie-Hellman) protects against classical attackers today, **Cryptographically Relevant Quantum Computers (CRQCs)** running **Shor's Algorithm** will solve discrete logarithms and prime factorization in polynomial time $\mathcal{O}((\log N)^3)$.
 
-Under this **Harvest Now, Decrypt Later (HNDL)** attack vector, every piece of data protected solely by classical public-key cryptography and archived today is already compromised in the future.
-
----
-
-## 2. Goals and Objectives
-
-1. **Quantum Immunity:** Implement NIST FIPS 203 lattice-based Module Learning With Errors ($M\text{-LWE}$) to ensure post-quantum resistance against Shor's algorithm.
-2. **Dual-Layer Defense:** Combine quantum-resistant ML-KEM-768 with classical X25519 ECDH via HKDF-SHA256 to guarantee that breaking the session key requires simultaneously breaking both classical elliptic curves and lattice mathematics.
-3. **Zero-Knowledge Transport:** Ensure the central relay router is entirely blind—it routes opaque byte streams without access to shared secrets, public keys, or message metadata.
-4. **Air-Gapped Sovereign AI:** Integrate local AI reasoning (Llama-3 via local Ollama daemon) on the receiving endpoint (`Bob`), guaranteeing that decrypted plaintext prompts never leak to commercial cloud backbones or third-party servers.
+Under this **Harvest Now, Decrypt Later (HNDL)** attack vector, traffic protected only by classical public-key cryptography and archived today can be decrypted retroactively once CRQCs mature.
 
 ---
 
-## 3. Key Features
+## 2. v2 Protocol Architecture
 
-- **Hybrid Key Encapsulation (FIPS 203 + RFC 7748):** Deterministic dual-layer key exchange combining `ML-KEM-768` (1184-byte public key) and `X25519` (32-byte public key).
-- **Dual-Secret HKDF Extraction:** SHA-256 HKDF extracts a single high-entropy 256-bit symmetric session key (`pq-hybrid-v1`).
-- **AES-256-GCM Authenticated Encryption:** Every packet is protected by a fresh 96-bit CSPRNG initialization vector (`os.urandom(12)`) and verified against a 128-bit GHASH authentication tag.
-- **Blind TCP Relay with Handshake Buffering:** A lightweight, non-inspecting router that transparently buffers initial handshake bytes when peers connect asynchronously, eliminating connection race conditions.
-- **Cryptographic Telemetry UI:** A real-time Streamlit dashboard visualizing session key fingerprints, nonce generation, ciphertext lengths, and decrypted outputs.
-- **Graceful Local AI Fallback:** Automated endpoint (`Bob`) responds via local Llama-3 when available, and provides informative offline receipts when the daemon is unreachable.
-- **LSB Steganography Engine:** Standalone bit-level steganography utility capable of embedding sensitive payloads into RGB images.
+Armadillo v2 upgrades the original unauthenticated v1 exchange with strict version enforcement, post-quantum identity authentication, forward-secret ratcheting, and traffic-analysis resistance:
 
----
-
-## 4. Architecture Overview
+1. **Strict `0x02` Wire Framing (`crypto_client.py`):**
+   - Every TCP frame carries a 4-byte length prefix (`>I`) followed by a 15-byte v2 header (`>BBBIQ`: `version=0x02`, `msg_type`, `flags`, `epoch`, `seq`).
+   - Message types: `HELLO_INIT`, `HELLO_RESP`, `DATA`, `REKEY_KEM_INIT`, `REKEY_KEM_RESP`.
+   - Any frame whose version byte is not `0x02` is **hard-rejected** (`ProtocolVersionError`) with no silent downgrade to v1.
+   - The full 15-byte v2 header is bound as AES-256-GCM `associated_data` (`AAD`).
+2. **ML-DSA-65 Mutual Authentication & 60-Digit Safety Numbers:**
+   - Endpoints sign domain-separated `HELLO_INIT` and `HELLO_RESP` handshake transcripts using **ML-DSA-65 (NIST FIPS 204)** identity keys (ephemeral or persisted with `0600` permissions via `ARMADILLO_IDENTITY_KEY`).
+   - Supports pinned peer public keys (`peer_identity_public_key`) and custom `peer_verifier` callbacks.
+   - Derives a symmetric 60-digit (12 × 5-digit) **Peer Safety Number** from both raw ML-DSA-65 public keys for out-of-band verification in the Streamlit sidebar and CLI output.
+3. **Hybrid Key Exchange (X25519 + ML-KEM-768):**
+   - Combines classical **X25519** ECDH (`32B` pubkey) and **ML-KEM-768** (**NIST FIPS 203**, `1184B` pubkey, `1088B` ciphertext), bound to the handshake `transcript_hash` via HKDF-SHA256 (`armadillo-v2-root`) into separate directional `a2b` / `b2a` chain keys.
+4. **Symmetric + Periodic ML-KEM-768 Ratchet:**
+   - **Per-message symmetric ratchet:** Advances the directional chain key on every message and deterministically derives `(next_chain_key, msg_key, 12B nonce)` bound to `(direction, epoch, seq)` — guaranteeing a `(key, nonce)` pair is never reused.
+   - **Replay & tamper protection:** Strict per-epoch monotonic `seq` checking rejects replayed or out-of-order frames (`ReplayError`), and receive state only advances after AEAD tag verification succeeds.
+   - **Periodic ML-KEM-768 rekeying:** Tracks `send_epoch` and `recv_epoch` independently. Only the initiator (`Alice`) triggers automatic periodic (`rekey_interval=20`) or manual (`rekey()`) ML-KEM-768 rekeys over AEAD + ML-DSA-65 authenticated control frames; `Bob` retains the prior epoch's receive chain until `DATA` arrives in the new epoch so simultaneous rekeys cannot deadlock and in-flight frames are never dropped.
+5. **Metadata Resistance (Fixed-Bucket Padding & Optional FIFO Send Jitter):**
+   - **Fixed-bucket payload padding:** Plaintext is wrapped as `[4B plaintext_len][UTF-8 bytes][random padding]` padded up to `(256, 1024, 4096, 16384, 65536)` bytes (or the next `65536`-byte multiple above `65532` bytes) prior to AES-256-GCM encryption, hiding exact message lengths from the relay.
+   - **Optional send jitter:** Setting `SEND_JITTER_MS` (e.g., `10,50`) or `send_jitter_ms=(min_ms, max_ms)` paces outbound frames via `secrets.randbelow()` on a dedicated FIFO worker thread without blocking `_receive_loop()` or reordering `seq` values.
 
 ```mermaid
-graph TD
-    subgraph AliceEndpoint["Client Endpoint: Alice (Initiator)"]
-        AliceUI["Streamlit Interface (Port 8501)"]
-        AliceKEM["Hybrid Engine\n- X25519 Priv/Pub (32B)\n- ML-KEM-768 Priv/Pub (1184B)"]
-        AliceHKDF["HKDF-SHA256 Derivation\n(pq-hybrid-v1)"]
-        AliceGCM["AES-256-GCM Engine\nNonce: os.urandom(12)"]
-    end
+sequenceDiagram
+    autonumber
+    participant Alice as Alice (Initiator)
+    participant Relay as Blind TCP Relay (server.py)
+    participant Bob as Bob (Responder)
 
-    subgraph RelayHost["Untrusted Transport Plane"]
-        Relay["Zero-Knowledge TCP Relay\n(server.py @ Port 5000)\n- Blind Byte Routing\n- Unrouted Handshake Buffer\n- Zero Access to Plaintext/Keys"]
-    end
-
-    subgraph BobEndpoint["Client Endpoint: Bob (Responder)"]
-        BobKEM["Hybrid Engine\n- X25519 Priv/Pub (32B)\n- ML-KEM Encapsulation (1088B)"]
-        BobHKDF["HKDF-SHA256 Derivation\n(pq-hybrid-v1)"]
-        BobGCM["AES-256-GCM Engine\nTag Verification (128-bit)"]
-        BobAI["Sovereign Local AI\n(Ollama Llama-3 @ 127.0.0.1)\n- Localhost Loopback Only\n- Zero Cloud Telemetry"]
-    end
-
-    AliceKEM -->|"1. alice_x25519_pub (32B) + alice_mlkem_pub (1184B)"| Relay
-    Relay -->|"2. Forward Alice Public Keys"| BobKEM
-    BobKEM -->|"3. bob_x25519_pub (32B) + mlkem_ciphertext (1088B)"| Relay
-    Relay -->|"4. Forward Bob Response"| AliceKEM
-
-    AliceKEM --> AliceHKDF --> AliceGCM
-    BobKEM --> BobHKDF --> BobGCM
-
-    AliceGCM <== "Encrypted Packets (Nonce + Ciphertext + Tag)" ==> Relay
-    Relay <== "Encrypted Packets (Nonce + Ciphertext + Tag)" ==> BobGCM
-
-    BobGCM --> BobAI
-    BobAI --> BobGCM
-```
-
-For detailed protocol specifications and sequence diagrams, see [docs/architecture.md](docs/architecture.md).  
-For the mathematical threat model and quantum resistance analysis, see [docs/threat_model.md](docs/threat_model.md).
-
----
-
-## 5. Technology Stack
-
-- **Language:** Python 3.11+ (Tested on Python 3.11, 3.12, 3.13, 3.14)
-- **Cryptography:** [`cryptography>=44.0.0`](https://cryptography.io/) (OpenSSL 3.2+ backend with native `MLKEM768`, `X25519`, `HKDF`, `AESGCM`)
-- **Frontend / Telemetry UI:** [Streamlit](https://streamlit.io/)
-- **Local AI Inference:** [LangChain Ollama](https://github.com/langchain-ai/langchain) + [Ollama](https://ollama.com/)
-- **Steganography:** [Pillow (PIL)](https://pillow.readthedocs.io/)
-- **Testing:** Standard Library `unittest` / `pytest`
-- **Automation / Task Runner:** GNU `make`
-
----
-
-## 6. Repository Structure
-
-```
-secure-chat/
-├── .github/
-│   ├── ISSUE_TEMPLATE/
-│   │   ├── bug_report.yml
-│   │   └── feature_request.yml
-│   ├── workflows/
-│   │   └── ci.yml
-│   ├── PULL_REQUEST_TEMPLATE.md
-│   └── dependabot.yml
-├── docs/
-│   ├── architecture.md          # Protocol diagrams and wire formatting
-│   ├── threat_model.md          # HNDL analysis, Shor's algorithm, lattice hardness
-│   ├── development.md           # Setup, test execution, style guidelines
-│   ├── deployment.md            # systemd services, Docker, network hardening
-│   └── troubleshooting.md       # Operational debugging and common errors
-├── pages/
-│   └── 1_Chat_Terminal.py       # Streamlit encrypted chat & cryptographic telemetry
-├── scripts/
-│   ├── run_relay.sh             # Launch blind TCP relay server
-│   ├── run_alice.sh             # Launch Streamlit operator terminal
-│   ├── run_bob.sh               # Launch headless Bob AI responder
-│   └── run_tests.sh             # Run automated unit test suite
-├── tests/
-│   ├── __init__.py
-│   ├── test_crypto_client.py    # Hybrid key exchange, HKDF, AES-GCM, tamper detection
-│   ├── test_server.py           # Relay routing, handshake queueing, disconnect handling
-│   ├── test_bob_agent.py        # Bob automated agent and Ollama fallback
-│   └── test_steganography.py    # LSB image encoding and decoding roundtrips
-├── .editorconfig                # Universal indentation and style rules
-├── .env.example                 # Safe environment configuration template
-├── .gitattributes               # Line ending normalization and binary flags
-├── .gitignore                   # Comprehensive Python/Streamlit ignore rules
-├── .pre-commit-config.yaml      # Pre-commit hooks for linting and formatting
-├── CHANGELOG.md                 # Keep a Changelog version history
-├── CODE_OF_CONDUCT.md           # Contributor Covenant v2.1
-├── CONTRIBUTING.md               # Contribution workflow and guidelines
-├── Home.py                      # Streamlit application landing page & threat model
-├── LICENSE                      # Proprietary notice pending licensing decision
-├── Makefile                     # Developer task runner (make test, make lint)
-├── README.md                    # Primary project documentation
-├── SECURITY.md                  # Vulnerability disclosure and reporting policy
-├── bob_agent.py                 # Automated responder connection supervisor
-├── bob_ai.py                    # Bob AI endpoint with Ollama integration
-├── crypto_client.py             # SecureClient cryptographic engine
-├── pyproject.toml               # PEP 621 package and tool metadata
-├── requirements.txt             # Pinned production dependencies
-├── requirements-dev.txt         # Development and testing dependencies
-├── server.py                    # Zero-knowledge TCP blind relay server
-└── stegno code.py               # LSB image steganography utility
+    Alice->>Relay: v2 HELLO_INIT (nonce + X25519 pub + ML-KEM-768 pub + ML-DSA-65 pub + sig)
+    Relay->>Bob: Forward opaque bytes
+    Note over Bob: Verify ML-DSA-65 sig & pin<br/>Compute 60-digit Safety Number<br/>Encapsulate ML-KEM-768 secret
+    Bob->>Relay: v2 HELLO_RESP (nonce + X25519 pub + ML-KEM-768 ct + ML-DSA-65 pub + sig)
+    Relay->>Alice: Forward opaque bytes
+    Note over Alice: Verify ML-DSA-65 sig & transcript<br/>Derive RK_0 + directional chains
+    Alice<<->>Bob: AES-256-GCM (padded buckets, deterministic nonce, epoch/seq AAD)
+    Note over Alice,Bob: Every N messages: Alice initiates REKEY_KEM_INIT <-> REKEY_KEM_RESP
 ```
 
 ---
 
-## 7. Prerequisites and Supported Environments
+## 3. Local AI Prompt-Injection Sandboxing & `--no-ai` Mode
 
-- **Operating System:** Linux (Ubuntu 22.04+, Fedora 39+, Debian 12+), macOS 13+, or Windows 11 (WSL2 recommended).
-- **Python:** Version 3.11 or newer.
-- **Hardware:** Minimum 2 GB RAM (8 GB+ recommended if running local Llama-3 with Ollama).
+Decrypted peer messages received by `bob_ai.py` and `bob_agent.py` pass through a defense-in-depth sandbox before reaching local Ollama (`ChatOllama`):
+
+- **Input Normalization & Screening:** NFKC Unicode normalization, stripping of format/zero-width/bidi (`Cf`) and control (`Cc`, excluding `\n`/`\t`) characters, `4,000`-character cap, neutralization of spoofed envelope tags, and heuristic screening (`detect_injection_signals()`) for instruction overrides, role spoofing, delimiter breakouts, and secret/tool probes — without echoing untrusted prompts verbatim in fallback errors.
+- **Randomized Per-Message Boundary Envelope:** Wraps sanitized text inside a fresh 128-bit `<UNTRUSTED_PEER_DATA_...>` tag paired with a strict data-only `SYSTEM_PROMPT` and zero bound tools/commands.
+- **Output Guard:** Strips control chars, enforces a `2,000`-character response cap, and blocks responses that leak the randomized boundary token or system prompt snippets.
+- **`--no-ai` Mode for Testers:** `langchain_ollama` is lazy-imported only when inference runs, so testers can run Bob without Ollama or `langchain-ollama`:
+
+```bash
+python3 bob_ai.py --no-ai --host 127.0.0.1 --port 5000
+# Or with the automated responder agent:
+python3 bob_agent.py --no-ai --host 127.0.0.1 --port 5000
+```
+
+Supported CLI flags on both `bob_ai.py` and `bob_agent.py`: `--no-ai`, `--model`, `--host`, `--port`, `--identity-key`.
 
 ---
 
-## 8. Installation and Setup
+## 4. Technology Stack
 
-### 8.1 Clone the Repository
+- **Language:** Python 3.11+ (Tested on Python 3.11–3.14)
+- **Cryptography:** [`cryptography>=51.0.1`](https://cryptography.io/) (`MLDSA65`, `MLKEM768`, `X25519`, `HKDF`, `AESGCM`)
+- **Frontend / Telemetry UI:** [Streamlit](https://streamlit.io/) (`Home.py`, `pages/1_Chat_Terminal.py`)
+- **Local AI Inference:** [LangChain Ollama](https://github.com/langchain-ai/langchain) + [Ollama](https://ollama.com/) (`--no-ai` mode available without Ollama)
+- **Steganography:** [Pillow (PIL)](https://pillow.readthedocs.io/) (`stegno code.py`)
+- **Testing & Linting:** `pytest`, `unittest`, `ruff`
+
+---
+
+## 5. Installation and Setup
+
 ```bash
 git clone https://github.com/waghmareayush1804-design/secure-chat.git
 cd secure-chat
-```
 
-### 8.2 Create and Activate Virtual Environment
-```bash
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-### 8.3 Install Dependencies
-```bash
-# Install runtime requirements:
-pip install -r requirements.txt
-
-# Or install development requirements (including pytest and ruff):
 pip install -r requirements-dev.txt
-```
-
-### 8.4 Environment Configuration
-Copy the configuration template:
-```bash
 cp .env.example .env
 ```
-Default parameters are pre-configured for local loopback operation (`127.0.0.1:5000`).
 
 ---
 
-## 9. Running the Application
+## 6. Running the Application
 
-Running the complete end-to-end system requires three processes:
-
-### Step 1: Start the Blind Relay Server
-```bash
-./scripts/run_relay.sh
-# Or directly: python3 server.py
-```
-*Expected Output:*
-```
-2026-10-23 21:00:00 [INFO] Zero-knowledge relay listening on 127.0.0.1:5000
-```
-
-### Step 2: Start Bob's AI Responder
-In a second terminal:
-```bash
-./scripts/run_bob.sh
-# Or directly: python3 bob_ai.py
-```
-*Expected Output:*
-```
-[Bob] Connecting to the encrypted relay on 127.0.0.1:5000...
-[Bob] Connected and responder handshake completed.
-```
-*(Note: If Ollama is not installed or running, Bob will operate in graceful offline fallback mode).*
-
-### Step 3: Launch Alice's Streamlit Operator Terminal
-In a third terminal:
-```bash
-./scripts/run_alice.sh
-# Or directly: streamlit run Home.py
-```
-Navigate your browser to `http://localhost:8501`, click **Launch Secure Terminal**, and begin exchanging post-quantum encrypted messages.
+1. **Start the Blind Relay Server:**
+   ```bash
+   ./scripts/run_relay.sh
+   # Or: python3 server.py
+   ```
+2. **Start Bob's Responder (Ollama or `--no-ai`):**
+   ```bash
+   ./scripts/run_bob.sh
+   # Or without Ollama: python3 bob_ai.py --no-ai
+   ```
+3. **Launch Alice's Streamlit Operator Terminal:**
+   ```bash
+   ./scripts/run_alice.sh
+   # Or: streamlit run Home.py
+   ```
+   Open `http://localhost:8501`, click **Launch Secure Terminal**, and verify the 60-digit peer safety number in the sidebar.
 
 ---
 
-## 10. Running Automated Tests
+## 7. Automated Tests, Offensive Security Suite & Benchmarks
 
-Project Armadillo includes 16 comprehensive unit tests verifying cryptographic primitives, TCP streaming reassembly, network relaying, and responder agents:
+Run the full test suite (36 tests: 28 unit/integration tests + 8 offensive security simulations) and linter inside `.venv`:
 
 ```bash
-# Using Make:
-make test
-
-# Using the test wrapper:
-./scripts/run_tests.sh
-
-# Directly with Python:
-python3 -m unittest discover -s tests -p "test_*.py" -v
+ruff check .
+pytest -v tests/
 ```
 
-### Test Coverage Highlights
-- ✅ **`test_direct_crypto_primitives`**: Verifies X25519, ML-KEM-768 encapsulation/decapsulation, and HKDF-SHA256 secret mixing.
-- ✅ **`test_tamper_detection`**: Simulates bit-flipping on ciphertexts and nonces, confirming AES-GCM tag verification failure.
-- ✅ **`test_rapid_successive_messages`**: Confirms that rapid back-to-back messaging without pauses maintains framing boundaries and decrypts without corruption.
-- ✅ **`test_large_message_payload`**: Validates deterministic reassembly and decryption of messages exceeding TCP socket buffer sizes (>60 KB).
-- ✅ **`test_network_tamper_resilience`**: Verifies that network tampering alerts the receiver without terminating the persistent connection.
-- ✅ **`test_buffering_for_subsequent_peer`**: Confirms that initial handshakes sent before peer arrival are buffered and delivered without race conditions.
-- ✅ **`test_hybrid_handshake_and_secure_messaging`**: Full end-to-end socket handshake and bidirectional encrypted messaging.
-- ✅ **`test_generate_response_offline_fallback`**: Verifies Bob handles offline Ollama daemons without unhandled exceptions.
-- ✅ **`test_encode_and_decode_roundtrip`**: Validates LSB steganography roundtrips on synthetic images.
+Run only the automated offensive security simulation suite (`tests/attack_sim/`):
+
+```bash
+pytest -v tests/attack_sim/
+```
+
+- `tests/attack_sim/test_mitm.py` — Rogue relay ephemeral key tampering (`AuthenticationError`), forged ML-DSA-65 identity substitution against pinned keys, and divergent safety numbers under active unpinned MITM.
+- `tests/attack_sim/test_replay.py` — Wire capture and replay of encrypted `DATA`, `REKEY_KEM_INIT`, and `REKEY_KEM_RESP` frames rejected by epoch/sequence tracking.
+- `tests/attack_sim/test_bitflip.py` — Bit-flips in v2 AAD header flags, `seq`, ciphertext, GCM authentication tag, and ML-DSA-65 handshake signature.
+- `tests/attack_sim/test_prompt_injection.py` — Indirect prompt-injection payloads (instruction overrides, role spoofing, delimiter breakouts, NFKC/zero-width/bidi obfuscation, control-char smuggling, oversized floods), output-guard leakage blocking, and end-to-end `--no-ai` relay tests.
+
+### Handshake & Ratchet Benchmarks
+
+Run the benchmark suite:
+
+```bash
+python scripts/bench_handshake.py
+```
+
+Measured on local loopback (Python 3.14.10, `cryptography 51.0.1`):
+
+| Benchmark | Iters | Min (ms) | Mean (ms) | P50 (ms) | P95 (ms) | Max (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| v2 Hybrid Handshake (TCP) | 20 | 2.765 | 3.103 | 3.080 | 3.427 | 3.874 |
+| Ratchet + Pad + AES-GCM RT | 1000 | 0.009 | 0.010 | 0.010 | 0.010 | 0.084 |
+| Periodic ML-KEM-768 Rekey | 20 | 1.307 | 1.576 | 1.543 | 1.962 | 2.017 |
 
 ---
 
-## 11. Environment Variables Reference
+## 8. Environment Variables Reference
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -261,28 +172,43 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 | `RELAY_PORT` | `5000` | Port used by the TCP relay for opaque byte transmission. |
 | `STREAMLIT_PORT` | `8501` | HTTP port for the Streamlit user interface. |
 | `OLLAMA_MODEL` | `llama3` | Ollama model tag invoked by the Bob responder. |
+| `ARMADILLO_NO_AI` | *(unset)* | Set to `1` / `true` to enable `--no-ai` mode via environment. |
+| `ARMADILLO_IDENTITY_KEY` | *(unset)* | Optional path to a persisted ML-DSA-65 identity key seed (`0600`). |
+| `SEND_JITTER_MS` | *(unset)* | Optional outbound send jitter range in ms (e.g., `10,50`). |
 | `LOG_LEVEL` | `INFO` | Relay logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ---
 
-## 12. Security Considerations & Disclosure
+## 9. Repository Structure
 
-- **Ephemeral Keys:** Fresh X25519 and ML-KEM-768 key pairs are generated for every session.
-- **Nonce Monotonicity:** AES-GCM nonces are generated per message via CSPRNG (`os.urandom(12)`).
-- **Compromise Boundary:** The relay server is assumed to be running on an untrusted or monitored host; it never possesses symmetric keys, private keys, or plaintext.
-- **Responsible Disclosure:** For vulnerability reports, please review our [SECURITY.md](SECURITY.md) policy.
+```
+secure-chat/
+├── .github/workflows/ci.yml        # CI running py_compile, ruff check, and pytest
+├── docs/                           # Architecture, threat model, dev, deployment, troubleshooting
+├── pages/1_Chat_Terminal.py        # Streamlit v2 encrypted chat, safety numbers, jitter controls
+├── scripts/
+│   ├── bench_handshake.py          # v2 handshake, ratchet, padding, and rekey benchmarks
+│   ├── run_alice.sh                # Launch Streamlit operator terminal
+│   ├── run_bob.sh                  # Launch headless Bob AI responder
+│   ├── run_relay.sh                # Launch blind TCP relay server
+│   └── run_tests.sh                # Run automated test suite
+├── tests/
+│   ├── attack_sim/                 # MITM, replay, bit-flip, and prompt-injection simulations
+│   ├── test_bob_agent.py           # Bob responder, sandboxing, --no-ai, and CLI tests
+│   ├── test_crypto_client.py       # v2 framing, ML-DSA-65, ratchet, rekey, padding, jitter tests
+│   ├── test_server.py              # Relay routing, buffering, disconnect handling
+│   └── test_steganography.py       # LSB image encoding and decoding roundtrips
+├── Home.py                         # Streamlit landing page & experimental prototype banner
+├── bob_agent.py                    # Automated responder connection supervisor & CLI
+├── bob_ai.py                       # Sandboxed Bob AI endpoint & --no-ai CLI
+├── crypto_client.py                # SecureClient v2 cryptographic & ratchet engine
+├── server.py                       # Zero-knowledge TCP blind relay server
+└── stegno code.py                  # LSB image steganography utility
+```
 
 ---
 
-## 13. License
+## 10. License & Maintainer
 
-Copyright (c) 2026 Ayush Nitin Waghmare. All Rights Reserved.  
-See [LICENSE](LICENSE) for terms.
-
----
-
-## 14. Lead Architect & Maintainer
-
-- **Architect:** Ayush Nitin Waghmare
-- **Institution:** Symbiosis Artificial Intelligence Institute
-- **Contact:** `ayush.waghmare.bsc2025@saii.siu.edu.in`
+- **License:** Copyright (c) 2026 Ayush Nitin Waghmare. All Rights Reserved. See [LICENSE](LICENSE).
+- **Lead Architect:** Ayush Nitin Waghmare (`ayush.waghmare.bsc2025@saii.siu.edu.in`) — Symbiosis Artificial Intelligence Institute.

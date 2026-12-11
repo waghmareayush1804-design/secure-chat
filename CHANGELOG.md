@@ -5,6 +5,20 @@ All notable changes to **Project Armadillo** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- **Armadillo v2 Wire Protocol (`0x02`):** 15-byte versioned header (`version`, `msg_type`, `flags`, `epoch`, `seq`) bound as AES-256-GCM AAD, with hard rejection of non-`0x02` frames (no v1 downgrade).
+- **ML-DSA-65 Authentication & Peer Safety Numbers:** Signed domain-separated handshake transcripts, `0600` persisted identity key support (`ARMADILLO_IDENTITY_KEY`), peer key pinning/verifiers, and symmetric 60-digit peer safety numbers displayed in the Streamlit UI and CLI logs.
+- **Symmetric + Periodic ML-KEM-768 Ratchet:** Per-message HKDF-SHA256 key ratcheting with deterministic 12-byte nonces, monotonic `seq` replay rejection, independent `send_epoch` / `recv_epoch` tracking, and initiator-driven periodic ML-KEM-768 rekeys without dropping in-flight frames.
+- **Metadata Resistance:** Fixed-bucket inner-envelope padding (`256`–`65536` bytes and `64 KiB` multiples above) and optional FIFO outbound send jitter (`SEND_JITTER_MS` / `send_jitter_ms`) using `secrets.randbelow` with clean shutdown on `close()`.
+- **Indirect Prompt-Injection Sandboxing & `--no-ai` Mode:** NFKC Unicode normalization, zero-width/control character stripping, 4,000-char input cap, injection heuristic screening without verbatim prompt echoing, randomized `<UNTRUSTED_PEER_DATA_...>` boundary wrapping, output guard, lazy `langchain_ollama` import, and `--no-ai` / CLI flags in `bob_ai.py` and `bob_agent.py`.
+- **Offensive Security Suite & Benchmarks:** Added `tests/attack_sim/` (`test_mitm.py`, `test_replay.py`, `test_bitflip.py`, `test_prompt_injection.py`) and `scripts/bench_handshake.py`.
+- **Experimental Prototype Banners & `.gitignore` Hardening:** Added experimental research prototype notices across UI/CLI entrypoints and excluded key directories/files (`keys/`, `.keys/`, `.armadillo/`, `identity_keys/`, `*.key`, `*.pem`, `*.sk`, `*.priv`) in `.gitignore`.
+
+### Changed
+- Raised minimum `cryptography` dependency to `>=51.0.1` for native `MLDSA65` support and updated CI (`.github/workflows/ci.yml`) to run `ruff check .` and `pytest -v tests/`.
+
 ## [0.1.0] - 2026-10-23
 
 ### Added

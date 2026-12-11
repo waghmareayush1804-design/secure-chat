@@ -5,7 +5,7 @@ import os
 
 import streamlit as st
 
-from crypto_client import SecureClient
+from crypto_client import EXPERIMENTAL_WARNING, SecureClient, parse_send_jitter
 
 st.set_page_config(page_title="E2EE Secure Chat", page_icon=":material/lock:")
 
@@ -21,9 +21,15 @@ def initialize_client() -> None:
 
     st.session_state.message_queue = []
     st.session_state.activity_queue = []
+    identity_key_path = os.environ.get("ARMADILLO_IDENTITY_KEY")
+    jitter_cfg = st.session_state.get("send_jitter_ms")
+    if jitter_cfg is None:
+        jitter_cfg = parse_send_jitter(os.environ.get("SEND_JITTER_MS"))
     client = SecureClient(
         st.session_state.message_queue,
         st.session_state.activity_queue,
+        identity_key_path=identity_key_path,
+        send_jitter_ms=jitter_cfg if jitter_cfg is not None else (0, 0),
     )
 
     try:
@@ -174,13 +180,33 @@ with st.sidebar:
     client = st.session_state.get("client")
     if client is not None:
         st.badge(
-            "Active: FIPS 203 Hybrid (X25519 + ML-KEM-768)",
+            "Active: v2 Hybrid (ML-DSA-65 + ML-KEM-768 + X25519)",
             color="green",
             icon=":material/verified_user:",
         )
+        if client.safety_number:
+            st.caption("Peer safety number (verify out-of-band)")
+            st.code(client.safety_number, language="text")
         key_data = hashlib.sha256(client.aes_key).hexdigest()[:32]
-        st.caption("Derived hybrid session key fingerprint")
+        st.caption(
+            f"Session fingerprint (send_epoch={client.send_epoch}, recv_epoch={client.recv_epoch})"
+        )
         st.code(key_data, language="text")
+        jitter_label = (
+            f"{client.send_jitter_ms[0]}–{client.send_jitter_ms[1]} ms"
+            if client.send_jitter_ms
+            else "disabled"
+        )
+        st.caption(f"Metadata protection: fixed-bucket padding | send jitter: {jitter_label}")
+        default_min, default_max = client.send_jitter_ms or (0, 0)
+        col_j1, col_j2 = st.columns(2)
+        with col_j1:
+            j_min = st.number_input("Min jitter (ms)", min_value=0, max_value=5000, value=default_min)
+        with col_j2:
+            j_max = st.number_input(
+                "Max jitter (ms)", min_value=int(j_min), max_value=10000, value=max(default_max, int(j_min))
+            )
+        st.session_state.send_jitter_ms = (int(j_min), int(j_max)) if j_max > 0 else None
         st.caption("The relay forwards ciphertext; this endpoint owns decryption.")
         if st.button("Reconnect session", icon=":material/sync:"):
             try:
@@ -208,6 +234,7 @@ with st.sidebar:
         st.rerun()
 
 st.title("End-to-end encrypted chat")
+st.warning(f"⚠️ {EXPERIMENTAL_WARNING}")
 st.caption("Alice's plaintext is encrypted before it reaches the localhost relay.")
 
 render_chat()
