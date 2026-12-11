@@ -112,6 +112,10 @@ st.markdown(
 # -----------------------------------------------------------------------------
 st.title("🛡️ Project Armadillo")
 st.subheader("Post-Quantum Zero-Knowledge Communications.")
+st.warning(
+    "⚠️ **Experimental Research Prototype:** Project Armadillo has not undergone an "
+    "independent cryptographic audit. Use for research and evaluation only."
+)
 
 m1, m2, m3 = st.columns(3)
 

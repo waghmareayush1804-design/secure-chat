@@ -36,6 +36,13 @@ dist/
 *.pem
 *.key
 *.cert
+*.sk
+*.priv
+keys/
+.keys/
+.armadillo/
+identity_keys/
+
 
 # Operating System metadata
 .DS_Store

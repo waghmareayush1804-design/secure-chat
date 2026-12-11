@@ -4,16 +4,22 @@ import time
 from pathlib import Path
 
 from bob_ai import generate_response
-from crypto_client import SecureClient
+from crypto_client import EXPERIMENTAL_WARNING, SecureClient
 
 
-def connect_to_router(host: str = "127.0.0.1", port: int = 5000, max_retries: int = 40):
+def connect_to_router(
+    host: str = "127.0.0.1",
+    port: int = 5000,
+    max_retries: int = 40,
+    identity_key_path: str | None = None,
+):
     """Connect Bob's automated responder agent to the encrypted relay."""
     for _ in range(max_retries):
         client = SecureClient(
             [],
             inbound_role="user",
             responder=generate_response,
+            identity_key_path=identity_key_path,
         )
         try:
             client.connect(port=port, role="Bob (Responder)", host=host, max_retries=1)
@@ -26,8 +32,15 @@ def connect_to_router(host: str = "127.0.0.1", port: int = 5000, max_retries: in
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).parent))
+    print(f"[Bob Agent] {EXPERIMENTAL_WARNING}", flush=True)
     target_host = os.environ.get("RELAY_HOST", "127.0.0.1")
     target_port = int(os.environ.get("RELAY_PORT", "5000"))
-    bob_client = connect_to_router(host=target_host, port=target_port)
+    identity_key_path = os.environ.get("ARMADILLO_IDENTITY_KEY")
+    bob_client = connect_to_router(
+        host=target_host,
+        port=target_port,
+        identity_key_path=identity_key_path,
+    )
+    print(f"[Bob Agent] Safety number: {bob_client.safety_number}", flush=True)
     while True:
         time.sleep(60)

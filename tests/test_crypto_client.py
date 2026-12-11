@@ -1,18 +1,31 @@
 import os
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
+from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import server
-from crypto_client import SecureClient
+from crypto_client import (
+    PROTOCOL_VERSION,
+    AuthenticationError,
+    MsgType,
+    ProtocolVersionError,
+    SecureClient,
+    compute_safety_number,
+    load_or_create_identity_key,
+    pack_v2_frame,
+    public_key_raw_bytes,
+    unpack_v2_frame,
+)
 
 
 class TestCryptoPrimitives(unittest.TestCase):
@@ -87,6 +100,47 @@ class TestCryptoPrimitives(unittest.TestCase):
             aesgcm.decrypt(bytes(corrupted_nonce), ciphertext, None)
 
         alice.close()
+
+    def test_v2_framing_rejects_non_v2_version(self):
+        """Verify pack/unpack v2 framing and hard-rejection of v1/unknown version bytes."""
+        frame = pack_v2_frame(MsgType.DATA, b"cipher", epoch=2, seq=7, flags=1)
+        header, msg_type, flags, epoch, seq, payload = unpack_v2_frame(frame)
+        self.assertEqual(len(header), 15)
+        self.assertEqual(msg_type, MsgType.DATA)
+        self.assertEqual(flags, 1)
+        self.assertEqual(epoch, 2)
+        self.assertEqual(seq, 7)
+        self.assertEqual(payload, b"cipher")
+
+        for bad_version in (0x00, 0x01, 0x03, 0xFF):
+            downgraded = bytes([bad_version]) + frame[1:]
+            with self.assertRaises(ProtocolVersionError):
+                unpack_v2_frame(downgraded)
+
+    def test_identity_key_persistence_and_safety_number(self):
+        """Verify ML-DSA-65 key persistence (0600) and symmetric safety numbers."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_file = Path(tmpdir) / "keys" / "alice.key"
+            k1 = load_or_create_identity_key(key_file)
+            k2 = load_or_create_identity_key(key_file)
+            self.assertEqual(
+                public_key_raw_bytes(k1.public_key()),
+                public_key_raw_bytes(k2.public_key()),
+            )
+            self.assertEqual(key_file.stat().st_mode & 0o777, 0o600)
+
+        alice_pub = public_key_raw_bytes(mldsa.MLDSA65PrivateKey.generate().public_key())
+        bob_pub = public_key_raw_bytes(mldsa.MLDSA65PrivateKey.generate().public_key())
+        carol_pub = public_key_raw_bytes(mldsa.MLDSA65PrivateKey.generate().public_key())
+
+        sn_ab = compute_safety_number(alice_pub, bob_pub)
+        sn_ba = compute_safety_number(bob_pub, alice_pub)
+        sn_ac = compute_safety_number(alice_pub, carol_pub)
+
+        self.assertEqual(sn_ab, sn_ba)
+        self.assertNotEqual(sn_ab, sn_ac)
+        self.assertEqual(len(sn_ab.split(" ")), 12)
+        self.assertTrue(all(len(group) == 5 and group.isdigit() for group in sn_ab.split(" ")))
 
 
 class TestCryptoClientNetwork(unittest.TestCase):
@@ -290,6 +344,220 @@ class TestCryptoClientNetwork(unittest.TestCase):
 
         tamper_events = [e for e in bob_activity if e.get("kind") == "tamper_alert"]
         self.assertTrue(len(tamper_events) >= 1)
+
+        alice.close()
+        bob.close()
+
+    def test_v1_downgrade_packet_hard_rejected(self):
+        """Verify live v2 session rejects v1 (0x01) framed packets without decrypting."""
+        alice_queue, bob_queue = [], []
+        bob_activity = []
+        alice = SecureClient(alice_queue)
+        bob = SecureClient(bob_queue, activity_queue=bob_activity, inbound_role="user")
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        v1_like_packet = bytes([0x01]) + os.urandom(32)
+        alice.conn.sendall(struct.pack(">I", len(v1_like_packet)) + v1_like_packet)
+        time.sleep(0.25)
+
+        tamper_events = [e for e in bob_activity if e.get("kind") == "tamper_alert"]
+        self.assertTrue(len(tamper_events) >= 1)
+        self.assertIn("only v2", tamper_events[0]["detail"])
+        self.assertEqual([m for m in bob_queue if m.get("role") == "user"], [])
+
+        alice.close()
+        bob.close()
+
+    def test_mldsa65_auth_pinning_and_safety_numbers(self):
+        """Verify ML-DSA-65 pinned peer authentication succeeds and mismatch fails."""
+        alice_key = mldsa.MLDSA65PrivateKey.generate()
+        bob_key = mldsa.MLDSA65PrivateKey.generate()
+        wrong_key = mldsa.MLDSA65PrivateKey.generate()
+
+        alice = SecureClient(
+            [],
+            identity_private_key=alice_key,
+            peer_identity_public_key=bob_key.public_key(),
+        )
+        bob = SecureClient(
+            [],
+            inbound_role="user",
+            identity_private_key=bob_key,
+            peer_identity_public_key=alice_key.public_key(),
+        )
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        self.assertIsNotNone(alice.safety_number)
+        self.assertEqual(alice.safety_number, bob.safety_number)
+        self.assertEqual(alice.peer_identity_public_bytes, public_key_raw_bytes(bob_key.public_key()))
+        alice.close()
+        bob.close()
+
+        # Now test mismatched pinned key rejection
+        alice_bad = SecureClient(
+            [],
+            identity_private_key=alice_key,
+            peer_identity_public_key=wrong_key.public_key(),
+        )
+        bob_other = SecureClient([], identity_private_key=bob_key)
+        errors: list[Exception] = []
+
+        def run_alice_expect_fail():
+            try:
+                alice_bad.connect(port=self.port, role="Alice (Initiator)", max_retries=3)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_alice_expect_fail, daemon=True)
+        t2 = threading.Thread(
+            target=bob_other.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t1.start()
+        time.sleep(0.05)
+        t2.start()
+        t1.join(timeout=4)
+        t2.join(timeout=4)
+
+        self.assertTrue(any(isinstance(err, AuthenticationError) for err in errors))
+        alice_bad.close()
+        bob_other.close()
+
+    def test_symmetric_ratchet_deterministic_nonces_and_replay_rejection(self):
+        """Verify per-message deterministic nonces never repeat and replays are rejected."""
+        alice_queue, bob_queue, bob_activity = [], [], []
+        alice = SecureClient(alice_queue, rekey_interval=0)
+        bob = SecureClient(bob_queue, activity_queue=bob_activity, inbound_role="user")
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        for i in range(4):
+            alice_queue.append({"role": "user", "content": f"msg-{i}"})
+            alice.send_message(f"msg-{i}")
+        time.sleep(0.4)
+
+        sent_cryptos = [m["crypto"] for m in alice_queue if "crypto" in m]
+        self.assertEqual(len(sent_cryptos), 4)
+        nonces = [c["nonce"] for c in sent_cryptos]
+        self.assertEqual(len(set(nonces)), 4)
+        self.assertEqual([c["seq"] for c in sent_cryptos], [0, 1, 2, 3])
+        self.assertEqual(alice.send_seq, 4)
+
+        # Replay packet seq=0 directly on the wire
+        first = sent_cryptos[0]
+        replay_header = struct.pack(">BBBIQ", PROTOCOL_VERSION, int(MsgType.DATA), 0, first["epoch"], first["seq"])
+        replay_frame = replay_header + bytes.fromhex(first["ciphertext"])
+        alice.conn.sendall(struct.pack(">I", len(replay_frame)) + replay_frame)
+        time.sleep(0.25)
+
+        user_msgs = [m["content"] for m in bob_queue if m.get("role") == "user"]
+        self.assertEqual(user_msgs, ["msg-0", "msg-1", "msg-2", "msg-3"])
+        tamper_events = [e for e in bob_activity if e.get("kind") == "tamper_alert"]
+        self.assertTrue(len(tamper_events) >= 1)
+
+        alice.close()
+        bob.close()
+
+    def test_periodic_mlkem768_rekey_and_epoch_progression(self):
+        """Verify Alice-initiated automatic and manual ML-KEM-768 rekeys without dropped frames."""
+        alice_queue, bob_queue = [], []
+        alice = SecureClient(alice_queue, rekey_interval=3)
+        bob = SecureClient(
+            bob_queue,
+            inbound_role="user",
+            responder=lambda text: f"ack:{text}",
+        )
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        with self.assertRaises(RuntimeError):
+            bob.rekey()
+
+        initial_root = alice.root_key
+        # Send 3 messages to trigger automatic rekey to epoch 1, then send more across epoch 1 -> 2
+        for i in range(7):
+            alice.send_message(f"ratchet-{i}")
+            time.sleep(0.08)
+
+        time.sleep(0.5)
+        self.assertGreaterEqual(alice.send_epoch, 2)
+        self.assertEqual(alice.send_epoch, bob.recv_epoch)
+        self.assertEqual(bob.send_epoch, alice.recv_epoch)
+        self.assertNotEqual(alice.root_key, initial_root)
+        self.assertEqual(alice.root_key, bob.root_key)
+
+        bob_received = [m["content"] for m in bob_queue if m.get("role") == "user"]
+        alice_received = [m["content"] for m in alice_queue if m.get("role") == "assistant"]
+        self.assertEqual(bob_received, [f"ratchet-{i}" for i in range(7)])
+        self.assertEqual(alice_received, [f"ack:ratchet-{i}" for i in range(7)])
+
+        # Explicit synchronous rekey
+        prev_epoch = alice.send_epoch
+        alice.rekey(wait=True, timeout=3.0)
+        self.assertEqual(alice.send_epoch, prev_epoch + 1)
+        alice.send_message("post-explicit-rekey")
+        time.sleep(0.3)
+        self.assertIn("post-explicit-rekey", [m["content"] for m in bob_queue if m.get("role") == "user"])
+        self.assertEqual(bob.recv_epoch, prev_epoch + 1)
 
         alice.close()
         bob.close()

@@ -6,7 +6,7 @@ import time
 
 from langchain_ollama import OllamaLLM
 
-from crypto_client import SecureClient
+from crypto_client import EXPERIMENTAL_WARNING, SecureClient
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,14 +27,23 @@ def generate_response(prompt: str, model: str | None = None) -> str:
 
 def main() -> None:
     """Connect Bob, process decrypted user messages, and reply securely."""
+    print(f"[Bob] {EXPERIMENTAL_WARNING}", flush=True)
     relay_host = os.environ.get("RELAY_HOST", "127.0.0.1")
     relay_port = int(os.environ.get("RELAY_PORT", "5000"))
+    identity_key_path = os.environ.get("ARMADILLO_IDENTITY_KEY")
     message_queue: list[dict[str, str]] = []
-    client = SecureClient(message_queue, inbound_role="user")
+    client = SecureClient(
+        message_queue,
+        inbound_role="user",
+        identity_key_path=identity_key_path,
+    )
 
     print(f"[Bob] Connecting to the encrypted relay on {relay_host}:{relay_port}...", flush=True)
     client.connect(relay_port, role="Bob (Responder)", host=relay_host)
-    print("[Bob] Connected and responder handshake completed.", flush=True)
+    print(
+        f"[Bob] Connected and v2 responder handshake completed. Safety number: {client.safety_number}",
+        flush=True,
+    )
 
     processed_index = 0
     while True:

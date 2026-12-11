@@ -5,7 +5,7 @@ import os
 
 import streamlit as st
 
-from crypto_client import SecureClient
+from crypto_client import EXPERIMENTAL_WARNING, SecureClient
 
 st.set_page_config(page_title="E2EE Secure Chat", page_icon=":material/lock:")
 
@@ -21,9 +21,11 @@ def initialize_client() -> None:
 
     st.session_state.message_queue = []
     st.session_state.activity_queue = []
+    identity_key_path = os.environ.get("ARMADILLO_IDENTITY_KEY")
     client = SecureClient(
         st.session_state.message_queue,
         st.session_state.activity_queue,
+        identity_key_path=identity_key_path,
     )
 
     try:
@@ -174,12 +176,17 @@ with st.sidebar:
     client = st.session_state.get("client")
     if client is not None:
         st.badge(
-            "Active: FIPS 203 Hybrid (X25519 + ML-KEM-768)",
+            "Active: v2 Hybrid (ML-DSA-65 + ML-KEM-768 + X25519)",
             color="green",
             icon=":material/verified_user:",
         )
+        if client.safety_number:
+            st.caption("Peer safety number (verify out-of-band)")
+            st.code(client.safety_number, language="text")
         key_data = hashlib.sha256(client.aes_key).hexdigest()[:32]
-        st.caption("Derived hybrid session key fingerprint")
+        st.caption(
+            f"Session fingerprint (send_epoch={client.send_epoch}, recv_epoch={client.recv_epoch})"
+        )
         st.code(key_data, language="text")
         st.caption("The relay forwards ciphertext; this endpoint owns decryption.")
         if st.button("Reconnect session", icon=":material/sync:"):
@@ -208,6 +215,7 @@ with st.sidebar:
         st.rerun()
 
 st.title("End-to-end encrypted chat")
+st.warning(f"⚠️ {EXPERIMENTAL_WARNING}")
 st.caption("Alice's plaintext is encrypted before it reaches the localhost relay.")
 
 render_chat()

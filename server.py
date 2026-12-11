@@ -119,6 +119,10 @@ def run_server(
         server_socket.listen()
         if stop_event is not None:
             server_socket.settimeout(0.5)
+        else:
+            LOGGER.warning(
+                "Project Armadillo is an experimental research prototype; not audited for production use."
+            )
         LOGGER.info("Zero-knowledge relay listening on %s:%d", host, port)
 
         try:
