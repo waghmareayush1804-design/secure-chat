@@ -107,10 +107,21 @@ cp .env.example .env
 
 ## 6. Running the Application
 
-1. **Start the Blind Relay Server:**
+1. **Start the Blind Relay Server (Python or Go):**
    ```bash
+   # Option A: Python reference relay
    ./scripts/run_relay.sh
    # Or: python3 server.py
+
+   # Option B: Drop-in Go relay (stdlib-only, race-tested)
+   make run-go-relay
+   # Or build manually:
+   cd relay-go && go build -o armadillo-relay .
+   ./armadillo-relay --host 127.0.0.1 --port 5000 --max-clients 100 --max-frame-bytes 16777216
+   ```
+   To build stripped cross-platform Go release binaries (`linux/amd64`, `linux/arm64`, `windows/amd64`, `darwin/amd64`, `darwin/arm64`) with `SHA256SUMS.txt` into `relay-go/dist/`:
+   ```bash
+   make build-relay-release
    ```
 2. **Start Bob's Responder (Ollama or `--no-ai`):**
    ```bash
@@ -128,11 +139,19 @@ cp .env.example .env
 
 ## 7. Automated Tests, Offensive Security Suite & Benchmarks
 
-Run the full test suite (36 tests: 28 unit/integration tests + 8 offensive security simulations) and linter inside `.venv`:
+Run the full test suite (37 tests: 28 unit/integration tests, 8 offensive security simulations, and Python ↔ Go v2 interop) and linter inside `.venv`:
 
 ```bash
 ruff check .
 pytest -v tests/
+```
+
+Run the Go relay static checks and race-detector suite:
+
+```bash
+cd relay-go
+go vet ./...
+go test -race -v ./...
 ```
 
 Run only the automated offensive security simulation suite (`tests/attack_sim/`):
@@ -162,6 +181,23 @@ Measured on local loopback (Python 3.14.10, `cryptography 51.0.1`):
 | Ratchet + Pad + AES-GCM RT | 1000 | 0.009 | 0.010 | 0.010 | 0.010 | 0.084 |
 | Periodic ML-KEM-768 Rekey | 20 | 1.307 | 1.576 | 1.543 | 1.962 | 2.017 |
 
+### Head-to-Head Relay Benchmark (Python `server.py` vs. Go `armadillo-relay`)
+
+Run the head-to-head relay benchmark:
+
+```bash
+python scripts/bench_relay.py
+```
+
+Measured on local loopback (`1024B` payload / `1028B` framed, `500` latency samples, `5,000` 2-peer frames, `10` peers × `300` frames = `27,000` delivered frames):
+
+| Relay Implementation | 2-Peer (frames/s) | 2-Peer (MB/s) | 10-Peer (frames/s) | 10-Peer (MB/s) | Latency Mean / P50 / P95 (ms) | RSS Steady / Peak (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Python `server.py` | 919,966 | 901.91 | 457,574 | 448.59 | 0.032 / 0.029 / 0.038 | 16.27 / 16.27 |
+| Go `armadillo-relay` | 167,879 | 164.58 | 1,139,732 | 1,117.37 | 0.013 / 0.010 / 0.013 | 17.61 / 17.61 |
+
+*(Note: `server.py` reads coalesced 64 KiB socket chunks in a single `recv()` burst for 2 peers, whereas `armadillo-relay` enforces per-frame 4-byte length bounds and serialized per-peer write deadlines on every frame—delivering 2.5× higher 10-peer concurrent throughput and 2.9× lower P50 latency.)*
+
 ---
 
 ## 8. Environment Variables Reference
@@ -183,11 +219,13 @@ Measured on local loopback (Python 3.14.10, `cryptography 51.0.1`):
 
 ```
 secure-chat/
-├── .github/workflows/ci.yml        # CI running py_compile, ruff check, and pytest
+├── .github/workflows/ci.yml        # CI running Go vet/race/build + Python ruff/pytest/interop
 ├── docs/                           # Architecture, threat model, dev, deployment, troubleshooting
 ├── pages/1_Chat_Terminal.py        # Streamlit v2 encrypted chat, safety numbers, jitter controls
+├── relay-go/                       # Stdlib-only Go blind TCP relay (main.go, relay.go, build.sh)
 ├── scripts/
 │   ├── bench_handshake.py          # v2 handshake, ratchet, padding, and rekey benchmarks
+│   ├── bench_relay.py              # Head-to-head Python server.py vs. Go relay benchmark
 │   ├── run_alice.sh                # Launch Streamlit operator terminal
 │   ├── run_bob.sh                  # Launch headless Bob AI responder
 │   ├── run_relay.sh                # Launch blind TCP relay server
@@ -196,6 +234,7 @@ secure-chat/
 │   ├── attack_sim/                 # MITM, replay, bit-flip, and prompt-injection simulations
 │   ├── test_bob_agent.py           # Bob responder, sandboxing, --no-ai, and CLI tests
 │   ├── test_crypto_client.py       # v2 framing, ML-DSA-65, ratchet, rekey, padding, jitter tests
+│   ├── test_go_relay_interop.py    # End-to-end Python v2 SecureClient <-> Go relay interop test
 │   ├── test_server.py              # Relay routing, buffering, disconnect handling
 │   └── test_steganography.py       # LSB image encoding and decoding roundtrips
 ├── Home.py                         # Streamlit landing page & experimental prototype banner
