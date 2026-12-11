@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import queue
+import secrets
 import socket
 import struct
 import threading
@@ -34,6 +36,9 @@ AES_GCM_NONCE_LEN = 12
 
 MAX_PACKET_SIZE = 16 * 1024 * 1024  # 16 MB maximum message payload guard
 DEFAULT_REKEY_INTERVAL = 20
+PADDING_BUCKETS = (256, 1024, 4096, 16384, 65536)
+LARGE_BUCKET_STEP = 65536
+FLAG_PADDED = 0x01
 
 EXPERIMENTAL_WARNING = (
     "WARNING: Project Armadillo is an experimental research prototype and has not "
@@ -52,6 +57,10 @@ class AuthenticationError(ValueError):
 
 class ReplayError(ValueError):
     """Raised when a replayed or out-of-order epoch/sequence frame is detected."""
+
+
+class PaddingError(ValueError):
+    """Raised when a decrypted payload has a malformed inner padding envelope."""
 
 
 class MsgType(IntEnum):
@@ -139,6 +148,69 @@ def compute_safety_number(local_pub_bytes: bytes, peer_pub_bytes: bytes) -> str:
     return " ".join(groups)
 
 
+def _select_padding_bucket(total_len: int) -> int:
+    """Return the fixed bucket size >= total_len (or next 64 KiB multiple above 65536)."""
+    for bucket in PADDING_BUCKETS:
+        if total_len <= bucket:
+            return bucket
+    return ((total_len + LARGE_BUCKET_STEP - 1) // LARGE_BUCKET_STEP) * LARGE_BUCKET_STEP
+
+
+def pad_payload(plaintext: bytes) -> bytes:
+    """Wrap plaintext in [4B length][plaintext][random padding] aligned to fixed buckets."""
+    total_needed = U32_STRUCT.size + len(plaintext)
+    bucket_size = _select_padding_bucket(total_needed)
+    pad_len = bucket_size - total_needed
+    return U32_STRUCT.pack(len(plaintext)) + plaintext + os.urandom(pad_len)
+
+
+def unpad_payload(padded: bytes) -> bytes:
+    """Validate and extract plaintext from a fixed-bucket padded inner envelope."""
+    if len(padded) < U32_STRUCT.size:
+        raise PaddingError(
+            f"Malformed inner envelope: expected at least {U32_STRUCT.size} bytes, got {len(padded)}"
+        )
+    (plaintext_len,) = U32_STRUCT.unpack(padded[: U32_STRUCT.size])
+    available = len(padded) - U32_STRUCT.size
+    if plaintext_len > available:
+        raise PaddingError(
+            f"Malformed inner envelope: declared length {plaintext_len} exceeds payload capacity {available}"
+        )
+    return padded[U32_STRUCT.size : U32_STRUCT.size + plaintext_len]
+
+
+def parse_send_jitter(
+    value: tuple[int, int] | list[int] | int | str | None,
+) -> tuple[int, int] | None:
+    """Parse optional send jitter configuration into (min_ms, max_ms) or None when disabled."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or raw == "0":
+            return None
+        sep = "," if "," in raw else ("-" if "-" in raw else None)
+        if sep is not None:
+            parts = [part.strip() for part in raw.split(sep)]
+            if len(parts) != 2:
+                raise ValueError(f"Invalid SEND_JITTER_MS format: {value!r}")
+            min_ms, max_ms = int(parts[0]), int(parts[1])
+        else:
+            min_ms, max_ms = 0, int(raw)
+    elif isinstance(value, int):
+        min_ms, max_ms = 0, value
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        min_ms, max_ms = int(value[0]), int(value[1])
+    else:
+        raise ValueError(f"Invalid send_jitter_ms value: {value!r}")
+
+    if min_ms < 0 or max_ms < 0 or min_ms > max_ms:
+        raise ValueError(f"Invalid send jitter bounds: ({min_ms}, {max_ms})")
+    if min_ms == 0 and max_ms == 0:
+        return None
+    return (min_ms, max_ms)
+
+
 def _derive_message_step(
     chain_key: bytes,
     direction: bytes,
@@ -218,6 +290,7 @@ class SecureClient:
         peer_identity_public_key: bytes | mldsa.MLDSA65PublicKey | None = None,
         peer_verifier: Callable[[bytes, str], bool] | None = None,
         rekey_interval: int = DEFAULT_REKEY_INTERVAL,
+        send_jitter_ms: tuple[int, int] | int | str | None = None,
     ):
         self.message_queue = message_queue
         self.activity_queue = activity_queue if activity_queue is not None else []
@@ -238,6 +311,10 @@ class SecureClient:
         self.expected_peer_public_bytes = _coerce_peer_public_bytes(peer_identity_public_key)
         self.peer_verifier = peer_verifier
         self.rekey_interval = rekey_interval
+        jitter_source = (
+            os.environ.get("SEND_JITTER_MS") if send_jitter_ms is None else send_jitter_ms
+        )
+        self.send_jitter_ms = parse_send_jitter(jitter_source)
 
         self.is_initiator = False
         self.peer_identity_public_key: mldsa.MLDSA65PublicKey | None = None
@@ -257,6 +334,9 @@ class SecureClient:
         self._pending_rekey: tuple[int, mlkem.MLKEM768PrivateKey, bytes] | None = None
         self._rekey_event = threading.Event()
         self._closed = False
+        self._outbound_queue: queue.Queue[bytes | None] | None = None
+        self._outbound_worker: threading.Thread | None = None
+        self._stop_outbound_event = threading.Event()
 
     def _record_activity(self, title, detail, direction, kind="status", data=None):
         event = {
@@ -270,9 +350,16 @@ class SecureClient:
         self.activity_queue.append(event)
 
     def close(self):
-        """Cleanly close the client connection."""
+        """Cleanly close the client connection and stop any outbound jitter worker."""
         self._closed = True
         self._rekey_event.set()
+        self._stop_outbound_event.set()
+        worker = self._outbound_worker
+        outbound_q = self._outbound_queue
+        if outbound_q is not None:
+            outbound_q.put(None)
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=2.0)
         try:
             self.conn.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -290,9 +377,51 @@ class SecureClient:
             buf.extend(chunk)
         return bytes(buf)
 
+    def _ensure_outbound_worker_locked(self) -> queue.Queue[bytes | None]:
+        if self._outbound_queue is None:
+            self._outbound_queue = queue.Queue()
+        if self._outbound_worker is None:
+            self._outbound_worker = threading.Thread(
+                target=self._outbound_worker_loop,
+                daemon=True,
+                name="armadillo-outbound-jitter",
+            )
+            self._outbound_worker.start()
+        return self._outbound_queue
+
+    def _outbound_worker_loop(self) -> None:
+        assert self._outbound_queue is not None
+        while True:
+            framed = self._outbound_queue.get()
+            try:
+                if framed is None or self._closed:
+                    break
+                if self.send_jitter_ms is not None:
+                    min_ms, max_ms = self.send_jitter_ms
+                    span = max_ms - min_ms
+                    delay_ms = min_ms + (secrets.randbelow(span + 1) if span > 0 else 0)
+                    if delay_ms > 0 and self._stop_outbound_event.wait(timeout=delay_ms / 1000.0):
+                        break
+                if self._closed:
+                    break
+                try:
+                    self.conn.sendall(framed)
+                except OSError:
+                    break
+            finally:
+                self._outbound_queue.task_done()
+
     def _send_frame(self, frame: bytes) -> None:
         framed = U32_STRUCT.pack(len(frame)) + frame
         self.conn.sendall(framed)
+
+    def _enqueue_or_send_locked(self, frame: bytes) -> None:
+        if self.send_jitter_ms is None:
+            self._send_frame(frame)
+            return
+        framed = U32_STRUCT.pack(len(frame)) + frame
+        outbound_q = self._ensure_outbound_worker_locked()
+        outbound_q.put(framed)
 
     def _recv_frame(self) -> tuple[bytes, MsgType, int, int, int, bytes]:
         raw_len = self._recv_exact(4)
@@ -555,7 +684,7 @@ class SecureClient:
         init_frame = header + encrypted
         self._rekey_event.clear()
         self._pending_rekey = (target_epoch, rekey_mlkem_priv, init_frame)
-        self._send_frame(init_frame)
+        self._enqueue_or_send_locked(init_frame)
         self._record_activity(
             "ML-KEM-768 rekey initiated",
             f"Initiated post-quantum ratchet to epoch {target_epoch}",
@@ -644,7 +773,7 @@ class SecureClient:
             self.send_chain_key = new_b2a_chain
             # Retain previous recv chain until Alice sends DATA in target_epoch.
             self._recv_chains[target_epoch] = (new_a2b_chain, 0)
-            self._send_frame(resp_header + encrypted_resp)
+            self._enqueue_or_send_locked(resp_header + encrypted_resp)
 
         self._record_activity(
             "ML-KEM-768 rekey completed",
@@ -719,12 +848,14 @@ class SecureClient:
         )
 
     def encrypt_and_send(self, plaintext: str):
+        raw_plaintext = plaintext.encode("utf-8")
+        padded_plaintext = pad_payload(raw_plaintext)
         self._record_activity(
             "Plaintext prepared",
-            f"{len(plaintext.encode('utf-8'))} bytes visible only to this client",
+            f"{len(raw_plaintext)} bytes padded to {len(padded_plaintext)}-byte bucket locally",
             "outbound",
             kind="plaintext",
-            data={"text": plaintext},
+            data={"text": plaintext, "padded_bytes": len(padded_plaintext)},
         )
 
         with self._send_lock:
@@ -737,9 +868,11 @@ class SecureClient:
             next_chain, msg_key, nonce = _derive_message_step(
                 self.send_chain_key, direction, epoch, seq
             )
-            header = HEADER_STRUCT.pack(PROTOCOL_VERSION, int(MsgType.DATA), 0, epoch, seq)
+            header = HEADER_STRUCT.pack(
+                PROTOCOL_VERSION, int(MsgType.DATA), FLAG_PADDED, epoch, seq
+            )
             ciphertext = AESGCM(msg_key).encrypt(
-                nonce, plaintext.encode("utf-8"), associated_data=header
+                nonce, padded_plaintext, associated_data=header
             )
             self.send_chain_key = next_chain
             self.send_seq = seq + 1
@@ -748,6 +881,7 @@ class SecureClient:
                 "version": PROTOCOL_VERSION,
                 "epoch": epoch,
                 "seq": seq,
+                "padded_bytes": len(padded_plaintext),
                 "nonce": nonce.hex(),
                 "ciphertext": ciphertext.hex(),
             }
@@ -762,18 +896,19 @@ class SecureClient:
 
             self._record_activity(
                 "AES-256-GCM encrypted",
-                f"v2 epoch={epoch} seq={seq} ({len(ciphertext)}B ciphertext)",
+                f"v2 epoch={epoch} seq={seq} ({len(ciphertext)}B ciphertext, {len(padded_plaintext)}B bucket)",
                 "outbound",
                 kind="encryption",
                 data={
                     "epoch": epoch,
                     "seq": seq,
+                    "padded_bytes": len(padded_plaintext),
                     "nonce": nonce.hex(),
                     "ciphertext_preview": ciphertext.hex()[:48],
                     "ciphertext_bytes": len(ciphertext),
                 },
             )
-            self._send_frame(header + ciphertext)
+            self._enqueue_or_send_locked(header + ciphertext)
             self._record_activity(
                 "Encrypted packet forwarded",
                 "The router can forward bytes but cannot read this message",
@@ -801,7 +936,8 @@ class SecureClient:
 
         direction = b"b2a" if self.is_initiator else b"a2b"
         next_chain, msg_key, nonce = _derive_message_step(chain_key, direction, epoch, seq)
-        plaintext = AESGCM(msg_key).decrypt(nonce, ciphertext, associated_data=header)
+        padded_plaintext = AESGCM(msg_key).decrypt(nonce, ciphertext, associated_data=header)
+        plaintext = unpad_payload(padded_plaintext)
 
         # Commit ratchet progression only after AEAD authentication succeeds.
         self._recv_chains[epoch] = (next_chain, expected_seq + 1)

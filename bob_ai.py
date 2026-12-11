@@ -6,7 +6,7 @@ import time
 
 from langchain_ollama import OllamaLLM
 
-from crypto_client import EXPERIMENTAL_WARNING, SecureClient
+from crypto_client import EXPERIMENTAL_WARNING, SecureClient, parse_send_jitter
 
 LOGGER = logging.getLogger(__name__)
 
@@ -31,17 +31,20 @@ def main() -> None:
     relay_host = os.environ.get("RELAY_HOST", "127.0.0.1")
     relay_port = int(os.environ.get("RELAY_PORT", "5000"))
     identity_key_path = os.environ.get("ARMADILLO_IDENTITY_KEY")
+    jitter_cfg = parse_send_jitter(os.environ.get("SEND_JITTER_MS"))
     message_queue: list[dict[str, str]] = []
     client = SecureClient(
         message_queue,
         inbound_role="user",
         identity_key_path=identity_key_path,
+        send_jitter_ms=jitter_cfg,
     )
 
     print(f"[Bob] Connecting to the encrypted relay on {relay_host}:{relay_port}...", flush=True)
     client.connect(relay_port, role="Bob (Responder)", host=relay_host)
     print(
-        f"[Bob] Connected and v2 responder handshake completed. Safety number: {client.safety_number}",
+        f"[Bob] Connected and v2 responder handshake completed. "
+        f"Safety number: {client.safety_number} | send_jitter_ms={client.send_jitter_ms}",
         flush=True,
     )
 

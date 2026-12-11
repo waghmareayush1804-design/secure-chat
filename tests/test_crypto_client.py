@@ -18,13 +18,18 @@ from crypto_client import (
     PROTOCOL_VERSION,
     AuthenticationError,
     MsgType,
+    PaddingError,
     ProtocolVersionError,
     SecureClient,
+    _derive_message_step,
     compute_safety_number,
     load_or_create_identity_key,
     pack_v2_frame,
+    pad_payload,
+    parse_send_jitter,
     public_key_raw_bytes,
     unpack_v2_frame,
+    unpad_payload,
 )
 
 
@@ -141,6 +146,53 @@ class TestCryptoPrimitives(unittest.TestCase):
         self.assertNotEqual(sn_ab, sn_ac)
         self.assertEqual(len(sn_ab.split(" ")), 12)
         self.assertTrue(all(len(group) == 5 and group.isdigit() for group in sn_ab.split(" ")))
+
+    def test_fixed_bucket_padding_boundaries_and_malformed_rejection(self):
+        """Verify exact padding bucket boundaries, roundtrips, and malformed length rejection."""
+        cases = [
+            (0, 256),
+            (2, 256),
+            (252, 256),
+            (253, 1024),
+            (1020, 1024),
+            (1021, 4096),
+            (4092, 4096),
+            (4093, 16384),
+            (16380, 16384),
+            (16381, 65536),
+            (65532, 65536),
+            (65533, 131072),
+            (70000, 131072),
+        ]
+        for raw_len, expected_bucket in cases:
+            raw = b"a" * raw_len
+            padded = pad_payload(raw)
+            self.assertEqual(len(padded), expected_bucket, f"failed for raw_len={raw_len}")
+            self.assertEqual(unpad_payload(padded), raw)
+
+        # Malformed inner envelopes must raise PaddingError
+        with self.assertRaises(PaddingError):
+            unpad_payload(b"abc")
+        with self.assertRaises(PaddingError):
+            unpad_payload(struct.pack(">I", 253) + os.urandom(252))
+        with self.assertRaises(PaddingError):
+            unpad_payload(struct.pack(">I", 0xFFFFFFFF) + os.urandom(252))
+
+    def test_parse_send_jitter_config(self):
+        """Verify send jitter config parser accepts valid forms and rejects invalid bounds."""
+        self.assertIsNone(parse_send_jitter(None))
+        self.assertIsNone(parse_send_jitter(""))
+        self.assertIsNone(parse_send_jitter("0"))
+        self.assertIsNone(parse_send_jitter((0, 0)))
+        self.assertEqual(parse_send_jitter(25), (0, 25))
+        self.assertEqual(parse_send_jitter("25"), (0, 25))
+        self.assertEqual(parse_send_jitter("10,50"), (10, 50))
+        self.assertEqual(parse_send_jitter("10-50"), (10, 50))
+        self.assertEqual(parse_send_jitter((5, 15)), (5, 15))
+
+        for bad in ("-1,10", "50,10", "1,2,3", (-1, 5), (20, 10), "abc"):
+            with self.assertRaises(ValueError):
+                parse_send_jitter(bad)
 
 
 class TestCryptoClientNetwork(unittest.TestCase):
@@ -561,6 +613,179 @@ class TestCryptoClientNetwork(unittest.TestCase):
 
         alice.close()
         bob.close()
+
+    def test_padded_wire_frame_sizes_and_over_64kb_payload(self):
+        """Verify different messages in one bucket emit identical ciphertext sizes and >64KB works."""
+        alice_queue, bob_queue = [], []
+        alice = SecureClient(alice_queue, rekey_interval=0)
+        bob = SecureClient(bob_queue, inbound_role="user")
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        short_msg = "hi"
+        medium_in_same_bucket = "x" * 200
+        over_64kb_msg = "Z" * 70000
+
+        for msg in (short_msg, medium_in_same_bucket, over_64kb_msg):
+            alice_queue.append({"role": "user", "content": msg})
+            alice.send_message(msg)
+        time.sleep(0.6)
+
+        sent_cryptos = [m["crypto"] for m in alice_queue if "crypto" in m]
+        self.assertEqual(len(sent_cryptos), 3)
+        ct_len_short = len(bytes.fromhex(sent_cryptos[0]["ciphertext"]))
+        ct_len_200 = len(bytes.fromhex(sent_cryptos[1]["ciphertext"]))
+        ct_len_large = len(bytes.fromhex(sent_cryptos[2]["ciphertext"]))
+
+        # Both fit in 256-byte bucket -> identical on-wire ciphertext (256B + 16B GCM tag)
+        self.assertEqual(ct_len_short, 256 + 16)
+        self.assertEqual(ct_len_200, 256 + 16)
+        self.assertEqual(ct_len_short, ct_len_200)
+        # 70,000B payload pads to 131,072B bucket -> 131,072B + 16B GCM tag
+        self.assertEqual(ct_len_large, 131072 + 16)
+
+        received = [m["content"] for m in bob_queue if m.get("role") == "user"]
+        self.assertEqual(received, [short_msg, medium_in_same_bucket, over_64kb_msg])
+
+        alice.close()
+        bob.close()
+
+    def test_malformed_inner_length_rejected_over_wire(self):
+        """Verify an authenticated frame carrying an invalid inner length triggers PaddingError."""
+        alice_queue, bob_queue, bob_activity = [], [], []
+        alice = SecureClient(alice_queue, rekey_interval=0)
+        bob = SecureClient(bob_queue, activity_queue=bob_activity, inbound_role="user")
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        # Craft a valid AEAD packet whose inner envelope claims plaintext_len=999 in a 256B bucket
+        next_chain, msg_key, nonce = _derive_message_step(
+            alice.send_chain_key, b"a2b", alice.send_epoch, alice.send_seq
+        )
+        bad_inner = struct.pack(">I", 999) + (b"B" * 252)
+        header = pack_v2_frame(MsgType.DATA, b"", epoch=alice.send_epoch, seq=alice.send_seq, flags=1)
+        bad_ct = AESGCM(msg_key).encrypt(nonce, bad_inner, associated_data=header)
+        alice.send_chain_key = next_chain
+        alice.send_seq += 1
+        alice._send_frame(header + bad_ct)
+        time.sleep(0.25)
+
+        tamper_events = [e for e in bob_activity if e.get("kind") == "tamper_alert"]
+        self.assertTrue(len(tamper_events) >= 1)
+        self.assertIn("Malformed inner envelope", tamper_events[0]["detail"])
+        self.assertEqual([m for m in bob_queue if m.get("role") == "user"], [])
+
+        alice.close()
+        bob.close()
+
+    def test_send_jitter_preserves_order_and_clean_shutdown(self):
+        """Verify FIFO jitter worker preserves strict seq order across rekey and closes fast."""
+        alice_queue, bob_queue = [], []
+        alice = SecureClient(alice_queue, rekey_interval=4, send_jitter_ms=(5, 15))
+        bob = SecureClient(bob_queue, inbound_role="user", send_jitter_ms=(5, 12))
+
+        t_alice = threading.Thread(
+            target=alice.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t_bob = threading.Thread(
+            target=bob.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t_alice.start()
+        time.sleep(0.05)
+        t_bob.start()
+        t_alice.join(timeout=4)
+        t_bob.join(timeout=4)
+
+        for i in range(10):
+            alice.send_message(f"jitter-{i}")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            received = [m["content"] for m in bob_queue if m.get("role") == "user"]
+            if len(received) == 10:
+                break
+            time.sleep(0.05)
+
+        received = [m["content"] for m in bob_queue if m.get("role") == "user"]
+        self.assertEqual(received, [f"jitter-{i}" for i in range(10)])
+
+        # Wait for the jittered ML-KEM-768 rekey roundtrip to complete, then send in epoch >= 1
+        rekey_deadline = time.monotonic() + 3.0
+        while time.monotonic() < rekey_deadline and alice.send_epoch < 1:
+            time.sleep(0.02)
+        self.assertGreaterEqual(alice.send_epoch, 1)
+
+        alice.send_message("post-rekey-jitter")
+        post_deadline = time.monotonic() + 3.0
+        while time.monotonic() < post_deadline:
+            if any(m.get("content") == "post-rekey-jitter" for m in bob_queue):
+                break
+            time.sleep(0.02)
+        self.assertGreaterEqual(bob.recv_epoch, 1)
+
+        alice.close()
+        bob.close()
+
+        # Verify close() wakes a sleeping outbound worker with a multi-second jitter delay
+        alice_slow = SecureClient([], rekey_interval=0, send_jitter_ms=(5000, 10000))
+        bob_slow = SecureClient([], inbound_role="user")
+        t1 = threading.Thread(
+            target=alice_slow.connect,
+            kwargs={"port": self.port, "role": "Alice (Initiator)", "max_retries": 3},
+            daemon=True,
+        )
+        t2 = threading.Thread(
+            target=bob_slow.connect,
+            kwargs={"port": self.port, "role": "Bob (Responder)", "max_retries": 3},
+            daemon=True,
+        )
+        t1.start()
+        time.sleep(0.05)
+        t2.start()
+        t1.join(timeout=4)
+        t2.join(timeout=4)
+
+        alice_slow.send_message("should-interrupt-on-close")
+        time.sleep(0.05)
+        start = time.monotonic()
+        alice_slow.close()
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        if alice_slow._outbound_worker is not None:
+            self.assertFalse(alice_slow._outbound_worker.is_alive())
+        bob_slow.close()
 
 
 if __name__ == "__main__":
